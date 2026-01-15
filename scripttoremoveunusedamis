@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+"""
+AMI and Snapshot Cleanup Script
+Identifies and optionally deregisters unused AMIs and orphaned snapshots in AWS.
+
+Requirements:
+- boto3
+- AWS credentials configured (via ~/.aws/credentials, environment vars, or IAM role)
+- Appropriate IAM permissions (ec2:DescribeImages, ec2:DescribeSnapshots, 
+  ec2:DescribeInstances, ec2:DeregisterImage, ec2:DeleteSnapshot)
+
+Usage:
+    python ami_cleanup.py --dry-run                    # Show what would be deleted
+    python ami_cleanup.py --execute                    # Actually delete resources
+    python ami_cleanup.py --days 90 --execute          # Delete AMIs older than 90 days
+    python ami_cleanup.py --exclude-tags "Production" "Critical" --execute
+"""
+
+import boto3
+import argparse
+from datetime import datetime, timezone, timedelta
+from collections import defaultdict
+import sys
+
+class AMICleanup:
+    def __init__(self, region='us-east-1', dry_run=True, days_old=30, exclude_tags=None):
+        """
+        Initialize the AMI cleanup utility.
+        
+        Args:
+            region: AWS region to scan
+            dry_run: If True, only report findings without deleting
+            days_old: Consider AMIs older than this many days as candidates
+            exclude_tags: List of tag values to exclude from cleanup
+        """
+        self.ec2_client = boto3.client('ec2', region_name=region)
+        self.ec2_resource = boto3.resource('ec2', region_name=region)
+        self.region = region
+        self.dry_run = dry_run
+        self.days_old = days_old
+        self.exclude_tags = exclude_tags or []
+        
+        self.unused_amis = []
+        self.orphaned_snapshots = []
+        self.total_storage_gb = 0
+        self.estimated_cost = 0
+        
+    def get_cutoff_date(self):
+        """Calculate the cutoff date for AMI age."""
+        return datetime.now(timezone.utc) - timedelta(days=self.days_old)
+    
+    def should_exclude_ami(self, ami):
+        """
+        Check if AMI should be excluded based on tags.
+        
+        Args:
+            ami: AMI object from boto3
+            
+        Returns:
+            True if AMI should be excluded, False otherwise
+        """
+        if not ami.get('Tags'):
+            return False
+            
+        for tag in ami['Tags']:
+            if tag['Value'] in self.exclude_tags:
+                print(f"  ℹ Excluding AMI {ami['ImageId']} (tag: {tag['Key']}={tag['Value']})")
+                return True
+        return False
+    
+    def get_all_amis(self):
+        """Retrieve all AMIs owned by this account."""
+        try:
+            response = self.ec2_client.describe_images(Owners=['self'])
+            return response['Images']
+        except Exception as e:
+            print(f"❌ Error retrieving AMIs: {e}")
+            sys.exit(1)
+    
+    def get_amis_in_use(self):
+        """Get set of AMI IDs currently in use by running or stopped instances."""
+        in_use = set()
+        
+        try:
+            paginator = self.ec2_client.get_paginator('describe_instances')
+            
+            for page in paginator.paginate():
+                for reservation in page['Reservations']:
+                    for instance in reservation['Instances']:
+                        # Include running and stopped instances
+                        if instance['State']['Name'] in ['running', 'stopped']:
+                            in_use.add(instance['ImageId'])
+            
+            return in_use
+        except Exception as e:
+            print(f"❌ Error retrieving instances: {e}")
+            return set()
+    
+    def get_amis_in_launch_templates(self):
+        """Get set of AMI IDs used in launch templates."""
+        in_use = set()
+        
+        try:
+            paginator = self.ec2_client.get_paginator('describe_launch_templates')
+            
+            for page in paginator.paginate():
+                for template in page['LaunchTemplates']:
+                    # Get all versions of the template
+                    versions = self.ec2_client.describe_launch_template_versions(
+                        LaunchTemplateId=template['LaunchTemplateId']
+                    )
+                    
+                    for version in versions['LaunchTemplateVersions']:
+                        launch_data = version['LaunchTemplateData']
+                        if 'ImageId' in launch_data:
+                            in_use.add(launch_data['ImageId'])
+            
+            return in_use
+        except Exception as e:
+            print(f"⚠ Warning: Error checking launch templates: {e}")
+            return set()
+    
+    def identify_unused_amis(self):
+        """Identify AMIs that are not in use and meet age criteria."""
+        print(f"\n🔍 Scanning for unused AMIs in {self.region}...")
+        print(f"   Criteria: Older than {self.days_old} days and not in use")
+        
+        all_amis = self.get_all_amis()
+        amis_in_use = self.get_amis_in_use()
+        amis_in_templates = self.get_amis_in_launch_templates()
+        
+        cutoff_date = self.get_cutoff_date()
+        
+        print(f"   Found {len(all_amis)} total AMIs")
+        print(f"   {len(amis_in_use)} AMIs in use by instances")
+        print(f"   {len(amis_in_templates)} AMIs in launch templates")
+        
+        for ami in all_amis:
+            ami_id = ami['ImageId']
+            
+            # Skip if in use
+            if ami_id in amis_in_use or ami_id in amis_in_templates:
+                continue
+            
+            # Skip if excluded by tags
+            if self.should_exclude_ami(ami):
+                continue
+            
+            # Check age
+            creation_date = datetime.strptime(ami['CreationDate'], '%Y-%m-%dT%H:%M:%S.%fZ')
+            creation_date = creation_date.replace(tzinfo=timezone.utc)
+            
+            if creation_date < cutoff_date:
+                # Calculate storage size
+                storage_size = 0
+                if 'BlockDeviceMappings' in ami:
+                    for device in ami['BlockDeviceMappings']:
+                        if 'Ebs' in device:
+                            storage_size += device['Ebs'].get('VolumeSize', 0)
+                
+                ami_name = ami.get('Name', 'N/A')
+                age_days = (datetime.now(timezone.utc) - creation_date).days
+                
+                self.unused_amis.append({
+                    'ImageId': ami_id,
+                    'Name': ami_name,
+                    'CreationDate': creation_date,
+                    'AgeDays': age_days,
+                    'StorageGB': storage_size,
+                    'SnapshotIds': [dev['Ebs']['SnapshotId'] for dev in ami.get('BlockDeviceMappings', []) if 'Ebs' in dev]
+                })
+                
+                self.total_storage_gb += storage_size
+        
+        print(f"\n✅ Found {len(self.unused_amis)} unused AMIs")
+        return self.unused_amis
+    
+    def identify_orphaned_snapshots(self):
+        """Identify snapshots not associated with any AMI."""
+        print(f"\n🔍 Scanning for orphaned snapshots...")
+        
+        # Get all snapshots owned by this account
+        try:
+            snapshots = self.ec2_client.describe_snapshots(OwnerIds=['self'])['Snapshots']
+        except Exception as e:
+            print(f"❌ Error retrieving snapshots: {e}")
+            return []
+        
+        # Get all AMIs to build snapshot-to-AMI mapping
+        all_amis = self.get_all_amis()
+        snapshots_in_use = set()
+        
+        for ami in all_amis:
+            if 'BlockDeviceMappings' in ami:
+                for device in ami['BlockDeviceMappings']:
+                    if 'Ebs' in device and 'SnapshotId' in device['Ebs']:
+                        snapshots_in_use.add(device['Ebs']['SnapshotId'])
+        
+        # Check for snapshots in use by volumes
+        volumes = self.ec2_client.describe_volumes()['Volumes']
+        for volume in volumes:
+            if volume.get('SnapshotId'):
+                snapshots_in_use.add(volume['SnapshotId'])
+        
+        print(f"   Found {len(snapshots)} total snapshots")
+        print(f"   {len(snapshots_in_use)} snapshots in use")
+        
+        cutoff_date = self.get_cutoff_date()
+        
+        for snapshot in snapshots:
+            snapshot_id = snapshot['SnapshotId']
+            
+            # Skip if in use
+            if snapshot_id in snapshots_in_use:
+                continue
+            
+            # Check if snapshot has exclude tags
+            tags = snapshot.get('Tags', [])
+            excluded = False
+            for tag in tags:
+                if tag['Value'] in self.exclude_tags:
+                    excluded = True
+                    break
+            
+            if excluded:
+                continue
+            
+            # Check age
+            start_time = snapshot['StartTime']
+            if start_time < cutoff_date:
+                age_days = (datetime.now(timezone.utc) - start_time).days
+                size_gb = snapshot['VolumeSize']
+                description = snapshot.get('Description', 'N/A')
+                
+                self.orphaned_snapshots.append({
+                    'SnapshotId': snapshot_id,
+                    'Description': description,
+                    'StartTime': start_time,
+                    'AgeDays': age_days,
+                    'SizeGB': size_gb
+                })
+                
+                self.total_storage_gb += size_gb
+        
+        print(f"\n✅ Found {len(self.orphaned_snapshots)} orphaned snapshots")
+        return self.orphaned_snapshots
+    
+    def calculate_estimated_cost(self):
+        """Calculate estimated monthly cost savings (rough estimate)."""
+        # EBS snapshot storage costs approximately $0.05 per GB-month
+        snapshot_cost_per_gb = 0.05
+        self.estimated_cost = self.total_storage_gb * snapshot_cost_per_gb
+        return self.estimated_cost
+    
+    def print_report(self):
+        """Print detailed report of findings."""
+        print("\n" + "="*80)
+        print("📊 CLEANUP REPORT")
+        print("="*80)
+        
+        if self.unused_amis:
+            print(f"\n🗑️  UNUSED AMIs ({len(self.unused_amis)}):")
+            print("-" * 80)
+            for ami in sorted(self.unused_amis, key=lambda x: x['AgeDays'], reverse=True):
+                print(f"\n  AMI ID:       {ami['ImageId']}")
+                print(f"  Name:         {ami['Name']}")
+                print(f"  Age:          {ami['AgeDays']} days")
+                print(f"  Created:      {ami['CreationDate'].strftime('%Y-%m-%d')}")
+                print(f"  Storage:      {ami['StorageGB']} GB")
+                print(f"  Snapshots:    {', '.join(ami['SnapshotIds'])}")
+        else:
+            print("\n✅ No unused AMIs found!")
+        
+        if self.orphaned_snapshots:
+            print(f"\n\n🗑️  ORPHANED SNAPSHOTS ({len(self.orphaned_snapshots)}):")
+            print("-" * 80)
+            for snap in sorted(self.orphaned_snapshots, key=lambda x: x['AgeDays'], reverse=True):
+                print(f"\n  Snapshot ID:  {snap['SnapshotId']}")
+                print(f"  Description:  {snap['Description'][:60]}")
+                print(f"  Age:          {snap['AgeDays']} days")
+                print(f"  Created:      {snap['StartTime'].strftime('%Y-%m-%d')}")
+                print(f"  Size:         {snap['SizeGB']} GB")
+        else:
+            print("\n✅ No orphaned snapshots found!")
+        
+        print("\n" + "="*80)
+        print("💰 COST SUMMARY")
+        print("="*80)
+        print(f"  Total Storage:          {self.total_storage_gb:.2f} GB")
+        print(f"  Estimated Monthly Cost: ${self.estimated_cost:.2f}")
+        print(f"  Estimated Annual Cost:  ${self.estimated_cost * 12:.2f}")
+        print("="*80)
+    
+    def deregister_amis(self):
+        """Deregister unused AMIs."""
+        if not self.unused_amis:
+            return
+        
+        print(f"\n🗑️  Deregistering {len(self.unused_amis)} AMIs...")
+        
+        for ami in self.unused_amis:
+            ami_id = ami['ImageId']
+            try:
+                if self.dry_run:
+                    print(f"  [DRY RUN] Would deregister: {ami_id} ({ami['Name']})")
+                else:
+                    self.ec2_client.deregister_image(ImageId=ami_id)
+                    print(f"  ✅ Deregistered: {ami_id} ({ami['Name']})")
+            except Exception as e:
+                print(f"  ❌ Error deregistering {ami_id}: {e}")
+    
+    def delete_snapshots(self):
+        """Delete orphaned snapshots."""
+        if not self.orphaned_snapshots:
+            return
+        
+        print(f"\n🗑️  Deleting {len(self.orphaned_snapshots)} snapshots...")
+        
+        for snap in self.orphaned_snapshots:
+            snapshot_id = snap['SnapshotId']
+            try:
+                if self.dry_run:
+                    print(f"  [DRY RUN] Would delete: {snapshot_id} ({snap['SizeGB']} GB)")
+                else:
+                    self.ec2_client.delete_snapshot(SnapshotId=snapshot_id)
+                    print(f"  ✅ Deleted: {snapshot_id} ({snap['SizeGB']} GB)")
+            except Exception as e:
+                print(f"  ❌ Error deleting {snapshot_id}: {e}")
+    
+    def run(self):
+        """Execute the cleanup process."""
+        print("\n" + "="*80)
+        print("🧹 AMI AND SNAPSHOT CLEANUP UTILITY")
+        print("="*80)
+        print(f"Region:       {self.region}")
+        print(f"Mode:         {'DRY RUN' if self.dry_run else 'EXECUTE'}")
+        print(f"Age filter:   {self.days_old}+ days")
+        print(f"Exclude tags: {', '.join(self.exclude_tags) if self.exclude_tags else 'None'}")
+        
+        # Identify resources
+        self.identify_unused_amis()
+        self.identify_orphaned_snapshots()
+        self.calculate_estimated_cost()
+        
+        # Print report
+        self.print_report()
+        
+        # Execute cleanup if requested
+        if not self.dry_run:
+            print("\n⚠️  EXECUTING CLEANUP...")
+            confirm = input("\nType 'DELETE' to confirm deletion: ")
+            if confirm == 'DELETE':
+                self.deregister_amis()
+                self.delete_snapshots()
+                print("\n✅ Cleanup complete!")
+            else:
+                print("\n❌ Cleanup cancelled.")
+        else:
+            print("\n💡 This was a dry run. Use --execute to perform actual cleanup.")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Identify and cleanup unused AMIs and orphaned snapshots',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  %(prog)s --dry-run
+  %(prog)s --days 90 --execute
+  %(prog)s --region us-west-2 --exclude-tags Production Critical --execute
+        """
+    )
+    
+    parser.add_argument(
+        '--region',
+        default='us-east-1',
+        help='AWS region to scan (default: us-east-1)'
+    )
+    
+    parser.add_argument(
+        '--days',
+        type=int,
+        default=30,
+        help='Consider resources older than this many days (default: 30)'
+    )
+    
+    parser.add_argument(
+        '--exclude-tags',
+        nargs='+',
+        help='Tag values to exclude from cleanup (e.g., Production Critical)'
+    )
+    
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument(
+        '--dry-run',
+        action='store_true',
+        help='Show what would be deleted without actually deleting'
+    )
+    
+    group.add_argument(
+        '--execute',
+        action='store_true',
+        help='Actually delete the identified resources'
+    )
+    
+    args = parser.parse_args()
+    
+    # Run cleanup
+    cleanup = AMICleanup(
+        region=args.region,
+        dry_run=args.dry_run,
+        days_old=args.days,
+        exclude_tags=args.exclude_tags
+    )
+    
+    cleanup.run()
+
+
+if __name__ == '__main__':
+    main()
